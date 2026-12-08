@@ -2,7 +2,7 @@ import { resumeAgent } from "../agents/resume.agent.js";
 import extractText from "../config/pdf.js";
 import Resume from "../models/resume.model.js";
 import { deleteResumeCache, resumeCacheTag, withCache } from "../utils/llmCache.js";
-import { LLMOutputError } from "../utils/llmJson.js";
+import { sendError } from "../utils/http.js";
 import { LIMITS } from "../utils/promptGuard.js";
 
 // Below this many characters the PDF is probably a scanned image.
@@ -62,19 +62,7 @@ export const uploadResume = async (req, res) => {
       data: resume,
     });
   } catch (error) {
-    console.error("Resume Upload Error:", error);
-
-    if (error instanceof LLMOutputError) {
-      return res.status(502).json({
-        success: false,
-        message: "The AI returned an invalid analysis. Please try again.",
-      });
-    }
-
-    return res.status(500).json({
-      success: false,
-      message: error.message || "Failed to analyze resume",
-    });
+    return sendError(res, error, "Resume upload");
   }
 };
 
@@ -109,11 +97,7 @@ export const deleteResume = async (req, res) => {
       removedCacheEntries,
     });
   } catch (error) {
-    console.error("Delete Resume Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message || "Failed to delete resume",
-    });
+    return sendError(res, error, "Delete resume");
   }
 };
 
@@ -134,10 +118,6 @@ export const getResume = async (req, res) => {
       data: resume,
     });
   } catch (error) {
-    console.error("Get Resume Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendError(res, error, "Get resume");
   }
 };

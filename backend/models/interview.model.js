@@ -172,12 +172,22 @@ const interviewSchema = new mongoose.Schema(
             type: Boolean,
             default: false,
         },
+
+        // Set while one request is scoring an answer, so a double click or a
+        // second tab can't score the same question twice (see the controller)
+        processingSince: {
+            type: Date,
+            default: null,
+        },
     },
     {
         timestamps: true,
     }
 );
 
+// History and dashboard: one user's interviews, newest first
+interviewSchema.index({ userId: 1, createdAt: -1 });
+
 const Interview = mongoose.model("Interview" , interviewSchema)
 
-export default Interview
+export default Interview
