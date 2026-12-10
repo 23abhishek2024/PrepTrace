@@ -6,6 +6,7 @@ import {
 } from "../controllers/resume.controller.js";
 import { isAuth } from "../middleware/isAuth.js";
 import { upload } from "../middleware/multer.js";
+import { aiLimiter } from "../middleware/rateLimit.js";
 
 const router = express.Router();
 
@@ -21,7 +22,7 @@ const handleUpload = (req, res, next) => {
   });
 };
 
-router.post("/upload", isAuth, handleUpload, uploadResume);
+router.post("/upload", isAuth, aiLimiter, handleUpload, uploadResume);
 router.get("/get-resume", isAuth, getResume);
 router.delete("/", isAuth, deleteResume); // DELETE /api/resume
 

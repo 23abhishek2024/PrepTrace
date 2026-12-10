@@ -1,4 +1,5 @@
 import { PDFParse } from "pdf-parse";
+import { AppError } from "../utils/http.js";
 
 // Extract plain text from a PDF held in memory (multer memoryStorage).
 const extractText = async (buffer) => {
@@ -9,7 +10,8 @@ const extractText = async (buffer) => {
     return result.text || "";
   } catch (error) {
     console.error("PDF Parsing Error:", error);
-    throw new Error("Failed to extract text from PDF: " + error.message);
+    // A broken or password-protected PDF is the user's file, not a server bug
+    throw new AppError(400, "Could not read this PDF. Please upload a valid, text-based PDF.");
   }
 };
 

@@ -78,7 +78,7 @@ Every LLM feature goes through the same reliability layer. The goal: the model c
 | Concern | What PrepTrace does | Where |
 |---|---|---|
 | **Invalid LLM output** | Every reply is parsed (tolerates ```` ```json ```` fences and extra text) and validated with a Zod schema. If validation fails, the exact errors are sent back to the model for one repair attempt. If it still fails, the API returns a clean `502` instead of crashing or saving bad data. | `utils/llmJson.js`, `schemas/llm.schemas.js` |
-| **Unstable or unexplainable scores** | Scoring tasks (ATS analysis, answer feedback, summary) run at temperature 0. The ATS score is a weighted rubric computed in code, and the JD keyword match is deterministic. | `config/llm.js`, `utils/atsScore.js` |
+| **Unstable or unexplainable scores** | Scoring tasks (ATS analysis, answer feedback, summary) run at temperature 0. The ATS score is a weighted rubric computed in code, the JD keyword match is deterministic, and the overall interview score is the average of the answer scores, also computed in code (the LLM only writes the report text). | `config/llm.js`, `utils/atsScore.js`, `utils/interviewScore.js` |
 | **Prompt injection** | Rules live in the system message. Resumes, job descriptions and answers are wrapped in `<untrusted_*>` tags that users cannot close, length-capped, and never treated as instructions. Instruction-like text is detected, logged and flagged (`injectionFlag`) without auto-penalizing legitimate answers. The resume used for interviews and roadmaps is always loaded from the database, never taken from the request body. | `utils/promptGuard.js` |
 | **Generic questions (RAG)** | 167 curated questions are embedded locally with `all-MiniLM-L6-v2` (transformers.js, no API key). For each interview, the role and resume skills are embedded, the bank is ranked by cosine similarity (max 2 per topic for variety), and the top 8 are given to the model as references. Each generated question stores the `refId` of the bank question it was based on; ids the model invents are dropped. If the bank or the embedder is unavailable, generation continues without references. | `rag/`, `scripts/seedQuestions.js` |
 | **Cost and latency** | Results for identical inputs (same resume + JD, same roadmap request) are cached in MongoDB under a sha256 key of task, prompt version, model and inputs, with a 7-day TTL index. Bumping a prompt version invalidates old entries. A cache failure never fails the request. | `utils/llmCache.js` |
@@ -93,7 +93,7 @@ Every LLM feature goes through the same reliability layer. The goal: the model c
 ### Tests and evaluation
 ```bash
 cd backend
-npm test                     # unit tests: fake LLM + fake embedder, no API key or database needed
+npm test                     # 64 unit tests: fake LLM + fake embedder, no API key or database needed
 npm run eval -- --mock       # offline dry run of the eval harness (checks the harness, not the model)
 npm run eval                 # real eval with GROQ_API_KEY (and MongoDB for the RAG checks)
 npm run eval -- --runs 5     # more repetitions for the score-consistency check
@@ -200,10 +200,11 @@ preptrace/
 │   │   ├── question.model.js     # RAG question bank with embeddings
 │   │   └── llmCache.model.js     # Cached LLM results (7-day TTL index)
 │   ├── middleware/
-│   │   ├── isAuth.js             # JWT verification from HTTP-only cookie
+│   │   ├── isAuth.js             # JWT verification from HTTP-only cookie (+ token version)
+│   │   ├── rateLimit.js          # Login, AI and general request limits
 │   │   └── multer.js             # 5MB in-memory PDF upload handler
 │   ├── controllers/
-│   │   ├── auth.controller.js    # Register, login, logout, getMe
+│   │   ├── auth.controller.js    # Register, login, logout, logout-all, getMe
 │   │   ├── resume.controller.js  # Upload & evaluate PDF resumes
 │   │   ├── interview.controller.js # Start, step-through, and summarize interviews
 │   │   └── roadmap.controller.js # Generate and fetch career roadmaps
@@ -364,7 +365,9 @@ All protected routes automatically authenticate via the HTTP-only `token` cookie
 | `POST` | `/api/auth/register` | Public | Register new candidate account | `{ name, email, password }` |
 | `POST` | `/api/auth/login` | Public | Login & receive HTTP-only JWT cookie | `{ email, password }` |
 | `GET` | `/api/auth/logout` | Public | Clear JWT cookie & terminate session | _None_ |
+| `POST` | `/api/auth/logout-all` | Cookie | Log out on every device (older tokens stop working) | _None_ |
 | `GET` | `/api/me` | Cookie | Retrieve authenticated profile | _None_ |
+| `GET` | `/api/health` | Public | `200` if MongoDB is connected, `503` if not | _None_ |
 
 ### 📄 Resume Scorer (`/api/resume`)
 
@@ -382,7 +385,7 @@ All protected routes automatically authenticate via the HTTP-only `token` cookie
 | `POST` | `/api/interview/answer` | Cookie | Submit answer, get feedback & next turn (empty answer = skip, scored 0) | `{ interviewId, answer }` |
 | `POST` | `/api/interview/end` | Cookie | End early: evaluates the typed answer, reports on answered questions only | `{ interviewId, answer }` |
 | `GET` | `/api/interview/:id` | Cookie | Retrieve interview report by ID | Path: `:id` |
-| `GET` | `/api/interview/all` | Cookie | List all past interviews for candidate | _None_ |
+| `GET` | `/api/interview/all` | Cookie | Dashboard stats + the 20 most recent interviews (summary fields) | _None_ |
 
 ### 🗺️ Career Roadmap (`/api/roadmap`)
 
@@ -399,7 +402,11 @@ All protected routes automatically authenticate via the HTTP-only `token` cookie
 1. **XSS & CSRF Defense**: Authentication tokens are stored exclusively in HTTP-only, SameSite cookies. Malicious client-side scripts cannot access `document.cookie`.
 2. **Password Cryptography**: Salted password hashing using `bcryptjs` with 10 rounds guarantees resistance against rainbow-table and dictionary attacks.
 3. **RAM Ingestion Safety**: Multer memory storage enforces a strict 5MB upload ceiling, protecting the Node.js V8 heap from buffer exhaustion and Out-of-Memory (OOM) crashes.
-4. **Injection Protection**: Parameterized Mongoose queries prevent NoSQL injection. Prompt injection is handled by the guard described in [AI Engineering](#3-ai-engineering): rules in the system message, user data in `<untrusted_*>` tags that cannot be closed early, length caps, detection and flagging, and eval cases that check injected resumes and answers do not get inflated scores.
+4. **Rate Limiting**: `express-rate-limit` allows 10 login/sign-up attempts per IP per 15 minutes, 60 AI requests per user per hour, and 500 API requests per IP per 15 minutes (all configurable). `helmet` sets security headers.
+5. **Safe Errors**: Unexpected errors are logged on the server; users get a generic message, never stack traces or database details.
+6. **One Scoring Request at a Time**: Submitting an answer atomically "claims" the interview (`findOneAndUpdate` on `processingSince`), so a double click, a second tab or the timer firing at the same moment can't score the same question twice (`409`).
+7. **Log Out Everywhere**: Each JWT carries the user's `tokenVersion`; `POST /api/auth/logout-all` bumps it, so every older token is rejected.
+8. **Injection Protection**: Request values used in queries (emails, ids) are converted to strings, so `{"$ne": null}` can't act as a query operator. Prompt injection is handled by the guard described in [AI Engineering](#3-ai-engineering): rules in the system message, user data in `<untrusted_*>` tags that cannot be closed early, length caps, detection and flagging, and eval cases that check injected resumes and answers do not get inflated scores.
 
 ---
 
