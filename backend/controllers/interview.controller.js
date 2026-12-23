@@ -3,20 +3,64 @@ import { interviewAgent } from "../agents/interview.agent.js";
 import { feedbackAgent } from "../agents/feedback.agent.js";
 import { summaryAgent } from "../agents/summary.agent.js";
 import Resume from "../models/resume.model.js";
-import { LLMOutputError } from "../utils/llmJson.js";
+import { sendError } from "../utils/http.js";
+import { cleanShortField } from "../utils/promptGuard.js";
+import { buildInterviewStats, computeOverallScore } from "../utils/interviewScore.js";
 
-// Clean message when the AI keeps returning invalid output.
-const sendError = (res, error) => {
-  if (error instanceof LLMOutputError) {
-    return res.status(502).json({
-      success: false,
-      message: "The AI returned an invalid response. Please try again.",
-    });
+// A claim older than this is treated as abandoned (e.g. the server restarted mid-request)
+const CLAIM_TIMEOUT_MS = 2 * 60 * 1000;
+
+// Atomically "claim" an in-progress interview for this request. MongoDB applies the
+// filter and the update as one operation on one document, so if two requests arrive
+// together (double click, two tabs, the timer firing as the user clicks Submit)
+// only one gets the interview back; the other gets null.
+export const claimInterview = (interviewId, userId) =>
+  Interview.findOneAndUpdate(
+    {
+      _id: interviewId,
+      userId, // ownership check: you can only touch your own interview
+      status: "in-progress",
+      $or: [
+        { processingSince: null },
+        { processingSince: { $lt: new Date(Date.now() - CLAIM_TIMEOUT_MS) } },
+      ],
+    },
+    { $set: { processingSince: new Date() } },
+    { new: true }
+  );
+
+const releaseClaim = (interviewId) =>
+  Interview.updateOne({ _id: interviewId }, { $set: { processingSince: null } }).catch((error) =>
+    console.error("Could not release interview claim:", error)
+  );
+
+// Why the claim failed: not yours / not found, already finished, or busy
+const explainFailedClaim = async (res, interviewId, userId) => {
+  const existing = await Interview.findOne({ _id: interviewId, userId });
+  if (!existing) {
+    return res.status(404).json({ success: false, message: "Interview not found" });
   }
-  return res.status(500).json({
+  if (existing.status === "completed") return { completed: existing };
+  return res.status(409).json({
     success: false,
-    message: error.message,
+    message: "Your previous answer is still being scored. Please wait a moment.",
   });
+};
+
+// The LLM writes the report text; the overall score is computed in code
+const finishInterview = async (interview, { endedEarly = false } = {}) => {
+  const report = await summaryAgent({
+    role: interview.role,
+    type: interview.type,
+    questions: interview.questions,
+  });
+  interview.status = "completed";
+  interview.endedEarly = endedEarly;
+  interview.overallScore = computeOverallScore(interview.questions);
+  interview.summary = report.summary || "";
+  interview.strengths = report.strengths || [];
+  interview.weaknesses = report.weaknesses || [];
+  interview.recommendations = report.recommendations || [];
 };
 
 export const startInterview = async (req, res) => {
@@ -24,16 +68,19 @@ export const startInterview = async (req, res) => {
     const userId = req.user._id;
     // `resume` in the request body is ignored on purpose: the resume is loaded
     // from the database so a client cannot inject a fake resume into the prompt.
-    const { type, role, useResume = false } = req.body;
+    const { type, useResume = false } = req.body;
+    const role = cleanShortField(req.body.role, 100);
+    const interviewType = String(type || "").toLowerCase();
+    const withResume = useResume === true || useResume === "true";
 
-    if (!type || !role) {
+    if (!interviewType || !role) {
       return res.status(400).json({
         success: false,
         message: "Interview type and role are required",
       });
     }
 
-    if (!["technical", "hr"].includes(String(type).toLowerCase())) {
+    if (!["technical", "hr"].includes(interviewType)) {
       return res.status(400).json({
         success: false,
         message: "Interview type must be technical or hr",
@@ -41,7 +88,7 @@ export const startInterview = async (req, res) => {
     }
 
     let resume = null;
-    if (useResume) {
+    if (withResume) {
       resume = await Resume.findOne({ userId }).lean();
       if (!resume) {
         return res.status(400).json({
@@ -52,29 +99,19 @@ export const startInterview = async (req, res) => {
     }
 
     // Questions are generated with references retrieved from the question bank (RAG)
-    const { questions } = await interviewAgent({
-      role,
-      type,
-      resume,
-    });
-
-    if (!questions || !Array.isArray(questions) || questions.length === 0) {
-      return res.status(500).json({
-        success: false,
-        message: "Failed to generate interview questions",
-      });
-    }
+    const { questions } = await interviewAgent({ role, type: interviewType, resume });
 
     const interview = await Interview.create({
       userId,
-      type: String(type).toLowerCase(),
+      type: interviewType,
       role,
-      useResume,
+      useResume: withResume,
       questions,
       currentQuestion: 0,
       status: "in-progress",
     });
 
+    // Only the first question is sent; each answer's response brings the next one
     return res.status(200).json({
       success: true,
       interviewId: interview._id,
@@ -83,101 +120,75 @@ export const startInterview = async (req, res) => {
       question: interview.questions[0],
     });
   } catch (error) {
-    console.error("Start Interview Error:", error);
-    return sendError(res, error);
+    return sendError(res, error, "Start interview");
   }
 };
 
 export const submitAnswer = async (req, res) => {
-  try {
-    const userId = req.user._id;
-    const { interviewId, answer } = req.body;
+  const userId = req.user._id;
+  // String() so an object like {"$ne": null} can't be used as a query operator
+  const interviewId = req.body.interviewId ? String(req.body.interviewId) : "";
+  const { answer } = req.body;
 
-    if (!interviewId || answer === undefined) {
-      return res.status(400).json({
-        success: false,
-        message: "Interview Id and Answer are required",
-      });
-    }
-
-    const interview = await Interview.findOne({
-      _id: interviewId,
-      userId,
+  if (!interviewId || answer === undefined) {
+    return res.status(400).json({
+      success: false,
+      message: "Interview Id and Answer are required",
     });
+  }
 
+  let interview = null;
+  try {
+    interview = await claimInterview(interviewId, userId);
     if (!interview) {
-      return res.status(404).json({
-        success: false,
-        message: "Interview not found",
-      });
+      const result = await explainFailedClaim(res, interviewId, userId);
+      if (result?.completed) {
+        return res.status(400).json({ success: false, message: "Interview already completed" });
+      }
+      return result;
     }
 
-    if (interview.status === "completed") {
-      return res.status(400).json({
-        success: false,
-        message: "Interview already completed",
-      });
-    }
-
+    // The server, not the client, decides which question is being answered
     const index = interview.currentQuestion;
     const currentQuestion = interview.questions[index];
-
     if (!currentQuestion) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid question index",
-      });
+      await releaseClaim(interview._id);
+      return res.status(400).json({ success: false, message: "Invalid question index" });
     }
 
-    currentQuestion.userAnswer = answer;
-
-    const completed = interview.currentQuestion + 1 >= interview.questions.length;
-
-    const feedback = await feedbackAgent({
+    const answerText = String(answer ?? "");
+    currentQuestion.userAnswer = answerText;
+    currentQuestion.feedback = await feedbackAgent({
       question: currentQuestion.question,
-      answer,
+      answer: answerText, // empty (skipped) answers score 0 without an AI call
       difficulty: currentQuestion.difficulty,
     });
+    interview.currentQuestion = index + 1;
 
-    currentQuestion.feedback = feedback;
-    interview.currentQuestion++;
+    const completed = interview.currentQuestion >= interview.questions.length;
+    if (completed) await finishInterview(interview);
+
+    interview.processingSince = null; // release the claim in the same save
+    await interview.save();
 
     if (completed) {
-      const report = await summaryAgent({
-        role: interview.role,
-        type: interview.type,
-        questions: interview.questions,
-      });
-
-      interview.status = "completed";
-      interview.overallScore = report.overallScore || 0;
-      interview.summary = report.summary || "";
-      interview.strengths = report.strengths || [];
-      interview.weaknesses = report.weaknesses || [];
-      interview.recommendations = report.recommendations || [];
-
-      await interview.save();
-
       return res.status(200).json({
         success: true,
         completed: true,
         interview,
-        feedback,
+        feedback: currentQuestion.feedback,
       });
     }
-
-    await interview.save();
-
     return res.status(200).json({
       success: true,
       completed: false,
       currentQuestion: interview.currentQuestion,
       question: interview.questions[interview.currentQuestion],
-      feedback,
+      feedback: currentQuestion.feedback,
     });
   } catch (error) {
-    console.error("Submit Answer Error:", error);
-    return sendError(res, error);
+    if (interview) await releaseClaim(interview._id); // let the user try again
+    return sendError(res, error, "Submit answer");
   }
 };
 
@@ -187,29 +198,27 @@ export const submitAnswer = async (req, res) => {
 //    dashboard averages are not dragged down by questions that were never asked.
 // 3. If nothing was answered, the interview is discarded (there is nothing to report).
 export const endInterview = async (req, res) => {
+  const userId = req.user._id;
+  const interviewId = req.body.interviewId ? String(req.body.interviewId) : "";
+  const { answer = "" } = req.body;
+
+  if (!interviewId) {
+    return res.status(400).json({
+      success: false,
+      message: "Interview Id is required",
+    });
+  }
+
+  let interview = null;
   try {
-    const userId = req.user._id;
-    const { interviewId, answer = "" } = req.body;
-
-    if (!interviewId) {
-      return res.status(400).json({
-        success: false,
-        message: "Interview Id is required",
-      });
-    }
-
-    const interview = await Interview.findOne({ _id: interviewId, userId });
-
+    interview = await claimInterview(interviewId, userId);
     if (!interview) {
-      return res.status(404).json({
-        success: false,
-        message: "Interview not found",
-      });
-    }
-
-    // Already finished (e.g. double click): just return it
-    if (interview.status === "completed") {
-      return res.status(200).json({ success: true, completed: true, interview });
+      const result = await explainFailedClaim(res, interviewId, userId);
+      // Already finished (e.g. double click): just return it
+      if (result?.completed) {
+        return res.status(200).json({ success: true, completed: true, interview: result.completed });
+      }
+      return result;
     }
 
     const current = interview.questions[interview.currentQuestion];
@@ -237,21 +246,8 @@ export const endInterview = async (req, res) => {
     }
 
     interview.questions = interview.questions.slice(0, answeredCount);
-
-    const report = await summaryAgent({
-      role: interview.role,
-      type: interview.type,
-      questions: interview.questions,
-    });
-
-    interview.status = "completed";
-    interview.endedEarly = true;
-    interview.overallScore = report.overallScore || 0;
-    interview.summary = report.summary || "";
-    interview.strengths = report.strengths || [];
-    interview.weaknesses = report.weaknesses || [];
-    interview.recommendations = report.recommendations || [];
-
+    await finishInterview(interview, { endedEarly: true });
+    interview.processingSince = null;
     await interview.save();
 
     return res.status(200).json({
@@ -261,20 +257,14 @@ export const endInterview = async (req, res) => {
       interview,
     });
   } catch (error) {
-    console.error("End Interview Error:", error);
-    return sendError(res, error);
+    if (interview) await releaseClaim(interview._id);
+    return sendError(res, error, "End interview");
   }
 };
 
 export const getInterview = async (req, res) => {
   try {
-    const userId = req.user._id;
-    const { id } = req.params;
-
-    const interview = await Interview.findOne({
-      _id: id,
-      userId,
-    });
+    const interview = await Interview.findOne({ _id: req.params.id, userId: req.user._id });
 
     if (!interview) {
       return res.status(404).json({
@@ -288,11 +278,7 @@ export const getInterview = async (req, res) => {
       interview,
     });
   } catch (error) {
-    console.error("Get Interview Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendError(res, error, "Get interview");
   }
 };
 
@@ -300,116 +286,24 @@ export const getAllInterviews = async (req, res) => {
   try {
     const userId = req.user._id;
 
-    // Directly query MongoDB (Zero Redis)
-    const interviews = await Interview.find({ userId }).sort({ createdAt: -1 });
+    // Stats need only these fields; .lean() returns plain objects (faster than documents)
+    const forStats = await Interview.find({ userId })
+      .select("type status overallScore questions.feedback")
+      .lean();
 
-    const completed = interviews.filter((item) => item.status === "completed");
-    const totalQuestions = interviews.reduce((sum, item) => sum + item.questions.length, 0);
+    // History list: newest 20, summary fields only (not every answer and feedback)
+    const interviews = await Interview.find({ userId })
+      .sort({ createdAt: -1 })
+      .limit(20)
+      .select("role type status overallScore endedEarly createdAt")
+      .lean();
 
-    const averageScore =
-      completed.length > 0
-        ? Number(
-            (completed.reduce((sum, item) => sum + item.overallScore, 0) / completed.length).toFixed(1)
-          )
-        : 0;
-
-    const stats = {
-      totalInterviews: interviews.length,
-      totalQuestions,
-      completed: completed.length,
-      averageScore,
-    };
-
-    const getAverageData = (list) => {
-      if (!list.length) {
-        return [
-          { skill: "Correctness", score: 0 },
-          { skill: "Clarity", score: 0 },
-          { skill: "Relevance", score: 0 },
-          { skill: "Detail", score: 0 },
-          { skill: "Efficiency", score: 0 },
-          { skill: "Communication", score: 0 },
-          { skill: "Problem solving", score: 0 },
-          { skill: "Creativity", score: 0 },
-        ];
-      }
-
-      const total = {
-        correctness: 0,
-        clarity: 0,
-        relevance: 0,
-        detail: 0,
-        efficiency: 0,
-        communication: 0,
-        problemSolving: 0,
-        creativity: 0,
-      };
-
-      list.forEach((interview) => {
-        interview.questions.forEach((q) => {
-          total.correctness += q.feedback?.correctness || 0;
-          total.clarity += q.feedback?.clarity || 0;
-          total.relevance += q.feedback?.relevance || 0;
-          total.detail += q.feedback?.detail || 0;
-          total.efficiency += q.feedback?.efficiency || 0;
-          total.communication += q.feedback?.communication || 0;
-          total.problemSolving += q.feedback?.problemSolving || 0;
-          total.creativity += q.feedback?.creativity || 0;
-        });
-      });
-
-      const count = list.reduce((sum, item) => sum + item.questions.length, 0);
-
-      if (count === 0) {
-        return [
-          { skill: "Correctness", score: 0 },
-          { skill: "Clarity", score: 0 },
-          { skill: "Relevance", score: 0 },
-          { skill: "Detail", score: 0 },
-          { skill: "Efficiency", score: 0 },
-          { skill: "Communication", score: 0 },
-          { skill: "Problem solving", score: 0 },
-          { skill: "Creativity", score: 0 },
-        ];
-      }
-
-      return [
-        { skill: "Correctness", score: Math.round(total.correctness / count) },
-        { skill: "Clarity", score: Math.round(total.clarity / count) },
-        { skill: "Relevance", score: Math.round(total.relevance / count) },
-        { skill: "Detail", score: Math.round(total.detail / count) },
-        { skill: "Efficiency", score: Math.round(total.efficiency / count) },
-        { skill: "Communication", score: Math.round(total.communication / count) },
-        { skill: "Problem solving", score: Math.round(total.problemSolving / count) },
-        { skill: "Creativity", score: Math.round(total.creativity / count) },
-      ];
-    };
-
-    const technicalInterviews = completed.filter((item) => item.type === "technical");
-    const HrInterviews = completed.filter((item) => item.type === "hr");
-
-    const technicalData = getAverageData(technicalInterviews);
-    const hrData = getAverageData(HrInterviews);
-
-    const technicalCount = technicalInterviews.length;
-    const hrCount = HrInterviews.length;
-
-    const payload = {
+    return res.status(200).json({
       success: true,
       interviews,
-      stats,
-      technicalData,
-      hrData,
-      technicalCount,
-      hrCount,
-    };
-
-    return res.status(200).json(payload);
-  } catch (error) {
-    console.error("Get All Interviews Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
+      ...buildInterviewStats(forStats),
     });
+  } catch (error) {
+    return sendError(res, error, "Get all interviews");
   }
 };

@@ -18,9 +18,10 @@ const userSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
-    interviewCoin: {
+    // Bumped by "log out everywhere"; tokens carrying an older value are rejected
+    tokenVersion: {
       type: Number,
-      default: 1000,
+      default: 0,
     },
   },
   {

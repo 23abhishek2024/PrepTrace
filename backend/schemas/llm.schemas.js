@@ -105,8 +105,10 @@ export const feedbackSchema = z.object({
 // Interview summary
 // ---------------------------------------------------------------------------
 
+// The overall score is computed in code (utils/interviewScore.js), not by the LLM;
+// if a model still sends one it is ignored.
 export const summarySchema = z.object({
-  overallScore: score100,
+  overallScore: score100.optional(),
   summary: z.string().trim().min(1).max(2000),
   strengths: stringList(6, 150),
   weaknesses: stringList(6, 150),

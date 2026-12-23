@@ -275,11 +275,11 @@ function Step2interview({ interviewData, user }) {
 
   // After an answer is submitted or skipped: feedback, then next question or report
   const handleResult = useCallback(async (res, { speakFeedback = true } = {}) => {
-    if (!res) {
+    if (!res || res.success === false) {
       setLoading(false);
       setTimeLeft((t) => (t <= 0 ? 30 : t)); // avoid an instant auto-submit loop
       setTimerActive(true);
-      alert("Could not submit the answer. Check that the backend is running and try again.");
+      alert(res?.message || "Could not submit the answer. Check that the backend is running and try again.");
       return;
     }
 
@@ -365,8 +365,8 @@ function Step2interview({ interviewData, user }) {
     });
     setLoading(false);
 
-    if (!res) {
-      alert("Could not end the interview. Check that the backend is running and try again.");
+    if (!res || res.success === false) {
+      alert(res?.message || "Could not end the interview. Check that the backend is running and try again.");
       setTimerActive(true);
       if (micOn) startMic();
       return;

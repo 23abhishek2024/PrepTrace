@@ -23,14 +23,20 @@ export const getInterview = async (id) => {
 }
 
 
+// On an error the server's message is returned (e.g. 409 "still being scored",
+// 429 "too many requests"), so the page can show the real reason.
+const errorResult = (error, fallback) => ({
+    success: false,
+    message: error.response?.data?.message || fallback,
+})
+
 export const submitAnswer = async (data) => {
      try {
         const response = await api.post(`/api/interview/answer` , data)
-       
         return response.data
     } catch (error) {
         console.log(error)
-        return null
+        return errorResult(error, "Could not submit the answer. Check that the backend is running and try again.")
     }
 }
 
@@ -41,7 +47,7 @@ export const endInterview = async (data) => {
         return response.data
     } catch (error) {
         console.log(error)
-        return null
+        return errorResult(error, "Could not end the interview. Check that the backend is running and try again.")
     }
 }
 
@@ -54,4 +60,4 @@ export const getAllInterviews = async () => {
         console.log(error)
         return null
     }
-}
+}

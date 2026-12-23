@@ -3,7 +3,7 @@ import { roadmapAgent } from "../agents/roadmap.agent.js";
 import { resourceAgent } from "../agents/resource.agent.js";
 import Resume from "../models/resume.model.js";
 import { resumeCacheTag, withCache } from "../utils/llmCache.js";
-import { LLMOutputError } from "../utils/llmJson.js";
+import { sendError } from "../utils/http.js";
 
 export const generateRoadmap = async (req, res) => {
   try {
@@ -61,17 +61,7 @@ export const generateRoadmap = async (req, res) => {
       data: roadmap,
     });
   } catch (error) {
-    console.error("Generate Roadmap Error:", error);
-    if (error instanceof LLMOutputError) {
-      return res.status(502).json({
-        success: false,
-        message: "The AI returned an invalid roadmap. Please try again.",
-      });
-    }
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendError(res, error, "Generate roadmap");
   }
 };
 
@@ -86,11 +76,7 @@ export const getAllRoadmap = async (req, res) => {
       data: roadmaps,
     });
   } catch (error) {
-    console.error("Get All Roadmaps Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendError(res, error, "Get roadmaps");
   }
 };
 
@@ -116,10 +102,6 @@ export const getRoadmapbyId = async (req, res) => {
       data: roadmap,
     });
   } catch (error) {
-    console.error("Get Roadmap By Id Error:", error);
-    return res.status(500).json({
-      success: false,
-      message: error.message,
-    });
+    return sendError(res, error, "Get roadmap");
   }
 };
